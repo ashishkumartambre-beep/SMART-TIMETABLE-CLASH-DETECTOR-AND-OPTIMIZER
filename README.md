@@ -137,6 +137,12 @@ npm run build   # creates the optimized frontend in dist/
 npm start       # serves dist/ + API at http://localhost:3000
 ```
 
+### Deploying to Vercel
+
+1. Import the repository into Vercel (Build Command: `npm run build`, Output Directory: `dist`).
+2. Open **Project Settings → Environment Variables** in Vercel and add `GEMINI_API_KEY` (required for the AI Timetable Assistant) plus optional `SESSION_SECRET` and `ADMIN_PASSCODE`.
+3. Trigger a **Redeploy** so the serverless API function (`api/[...route].ts`) picks up the new environment variables.
+
 ### Other commands
 
 | Command | What it does |

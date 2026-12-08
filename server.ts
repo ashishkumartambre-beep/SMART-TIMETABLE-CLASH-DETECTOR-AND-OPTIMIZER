@@ -58,13 +58,11 @@ import {
 dotenv.config({ quiet: true });
 
 const PORT = Number(process.env.PORT) || 3000;
-// Bind to localhost only by default so the app is not reachable from other
-// devices on your network. Set HOST=0.0.0.0 in .env to expose it deliberately.
-const HOST = (process.env.HOST ?? '').trim() || '127.0.0.1';
-// `npm start` passes --production to serve the built files from dist/.
-// `npm run dev` (no flag) runs the Vite dev server with hot reload.
 const IS_PRODUCTION =
   process.argv.includes('--production') || process.env.NODE_ENV === 'production';
+// Bind to localhost in local dev by default, and 0.0.0.0 in production containers
+// (unless HOST is explicitly overridden in .env).
+const HOST = (process.env.HOST ?? '').trim() || (IS_PRODUCTION ? '0.0.0.0' : '127.0.0.1');
 const GEMINI_MODEL = (process.env.GEMINI_MODEL ?? '').trim() || 'gemini-4-hydrogen';
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const DATA_FILE = path.join(DATA_DIR, 'timetable.json');

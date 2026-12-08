@@ -65,6 +65,8 @@ const RESET_TOKENS_FILE = path.join(DATA_DIR, 'reset-tokens.json');
 const ACTIVITY_LOGS_FILE = path.join(DATA_DIR, 'activity-logs.json');
 const CHAT_HISTORY_FILE = path.join(DATA_DIR, 'chat-history.json');
 
+const GEMINI_MODEL = (process.env.GEMINI_MODEL ?? '').trim() || 'gemini-4-hydrogen';
+
 const SESSION_SECRET =
   process.env.SESSION_SECRET || 'smart-timetable-default-vercel-secret-key-2026';
 
@@ -225,10 +227,19 @@ async function writeChatHistory(messages: ChatMessageRecord[]): Promise<void> {
 
 function getGeminiClient(): GoogleGenAI {
   const apiKey = (process.env.GEMINI_API_KEY ?? '').trim();
-  if (!apiKey) {
-    throw new Error('GEMINI_API_KEY is not configured in Vercel Environment Variables.');
+  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
+    throw new Error(
+      'GEMINI_API_KEY is not configured. Add GEMINI_API_KEY in Vercel Project Settings → Environment Variables and redeploy.',
+    );
   }
-  return new GoogleGenAI({ apiKey });
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
+    },
+  });
 }
 
 function getAdminEnvPasscode(): string {
@@ -401,6 +412,14 @@ app.post('/api/auth/register', async (req, res) => {
       res.status(400).json({ error: 'Please fill all required fields correctly (8+ char password).' });
       return;
     }
+    if (role === 'faculty' && !facultyName) {
+      res.status(400).json({ error: 'Please select or enter your Faculty Name as listed in the timetable.' });
+      return;
+    }
+    if (role === 'student' && !batch) {
+      res.status(400).json({ error: 'Please select or enter your Student Batch / Section.' });
+      return;
+    }
     const users = await readUsers();
     if (users.some((u) => u.email === email)) {
       res.status(409).json({ error: 'An account with this email already exists.' });
@@ -419,6 +438,18 @@ app.post('/api/auth/register', async (req, res) => {
       lastLoginAt: nowIso,
     };
     await writeUsers([...users, newUser]);
+    await recordActivity({
+      category: 'auth',
+      action: role === 'faculty' ? 'FACULTY_SIGNUP' : 'STUDENT_SETUP',
+      actorEmail: newUser.email,
+      actorName: newUser.name,
+      actorRole: role,
+      targetProfile: role === 'faculty' ? facultyName : batch,
+      summary:
+        role === 'faculty'
+          ? `New faculty signup: ${newUser.name} linked to "${facultyName}" (${newUser.email})`
+          : `New student setup: ${newUser.name} linked to section "${batch}" (${newUser.email})`,
+    });
     const publicUser = sanitizeUser(newUser);
     res.status(201).json({
       token: signSessionToken(publicUser, SESSION_SECRET),
@@ -445,6 +476,14 @@ app.post('/api/auth/login', async (req, res) => {
         email: 'coordinator@college.local',
         role: 'admin',
       };
+      await recordActivity({
+        category: 'auth',
+        action: 'USER_SIGNIN',
+        actorEmail: adminUser.email,
+        actorName: adminUser.name,
+        actorRole: 'admin',
+        summary: 'Academic Coordinator signed in via environment passcode',
+      });
       res.json({
         token: signSessionToken(adminUser, SESSION_SECRET),
         user: adminUser,
@@ -462,6 +501,15 @@ app.post('/api/auth/login', async (req, res) => {
     }
     const updatedUser = { ...matched, lastLoginAt: new Date().toISOString() };
     await writeUsers(users.map((u) => (u.id === matched.id ? updatedUser : u)));
+    await recordActivity({
+      category: 'auth',
+      action: 'USER_SIGNIN',
+      actorEmail: updatedUser.email,
+      actorName: updatedUser.name,
+      actorRole: updatedUser.role,
+      targetProfile: updatedUser.facultyName ?? updatedUser.batch,
+      summary: `${updatedUser.name} (${updatedUser.role}) signed in`,
+    });
     const publicUser = sanitizeUser(updatedUser);
     res.json({
       token: signSessionToken(publicUser, SESSION_SECRET),
@@ -589,6 +637,15 @@ app.post('/api/timetable/entries', requireAuth, requireCoordinator, async (req: 
     await writeEntries(updated);
     const meta = buildAutoSaveMetaRecord(req.authUser!, updated.length, 'manual');
     await writeAutoSaveMeta(meta);
+    await recordActivity({
+      category: 'timetable',
+      action: 'CLASS_CREATED',
+      actorEmail: req.authUser!.email,
+      actorName: req.authUser!.name,
+      actorRole: req.authUser!.role,
+      targetProfile: newEntry.batch,
+      summary: `Added "${newEntry.subject}" (${newEntry.batch}, ${newEntry.faculty}, ${newEntry.room}) on ${newEntry.day} ${formatTime12h(newEntry.startTime)}–${formatTime12h(newEntry.endTime)}`,
+    });
     res.status(201).json({ created: newEntry, timetable: buildTimetablePayload(updated, meta) });
   } catch (err) {
     console.error(err);
@@ -624,6 +681,15 @@ app.put('/api/timetable/entries/:id', requireAuth, requireCoordinator, async (re
     await writeEntries(updated);
     const meta = buildAutoSaveMetaRecord(req.authUser!, updated.length, 'manual');
     await writeAutoSaveMeta(meta);
+    await recordActivity({
+      category: 'timetable',
+      action: 'CLASS_UPDATED',
+      actorEmail: req.authUser!.email,
+      actorName: req.authUser!.name,
+      actorRole: req.authUser!.role,
+      targetProfile: updatedEntry.batch,
+      summary: `Updated "${updatedEntry.subject}" (${updatedEntry.batch}, ${updatedEntry.room}) -> ${updatedEntry.day} ${formatTime12h(updatedEntry.startTime)}–${formatTime12h(updatedEntry.endTime)}`,
+    });
     res.json({ updated: updatedEntry, timetable: buildTimetablePayload(updated, meta) });
   } catch (err) {
     console.error(err);
@@ -635,10 +701,24 @@ app.delete('/api/timetable/entries/:id', requireAuth, requireCoordinator, async 
   try {
     const { id } = req.params;
     const entries = await readEntries();
+    const target = entries.find((e) => e.id === id);
+    if (!target) {
+      res.status(404).json({ error: 'Schedule entry not found.' });
+      return;
+    }
     const updated = entries.filter((e) => e.id !== id);
     await writeEntries(updated);
     const meta = buildAutoSaveMetaRecord(req.authUser!, updated.length, 'manual');
     await writeAutoSaveMeta(meta);
+    await recordActivity({
+      category: 'timetable',
+      action: 'CLASS_DELETED',
+      actorEmail: req.authUser!.email,
+      actorName: req.authUser!.name,
+      actorRole: req.authUser!.role,
+      targetProfile: target.batch,
+      summary: `Deleted "${target.subject}" (${target.batch}, ${target.day} ${formatTime12h(target.startTime)})`,
+    });
     res.json({ deletedId: id, timetable: buildTimetablePayload(updated, meta) });
   } catch (err) {
     console.error(err);
@@ -653,7 +733,8 @@ app.post('/api/timetable/import-csv', requireAuth, requireCoordinator, async (re
       res.status(400).json({ error: parsed.errors[0] ?? 'No valid rows found.', errors: parsed.errors });
       return;
     }
-    const existing = req.body?.mode === 'replace' ? [] : await readEntries();
+    const mode = req.body?.mode === 'replace' ? 'replace' : 'append';
+    const existing = mode === 'replace' ? [] : await readEntries();
     const imported: ScheduleEntry[] = parsed.entries.map((row) => ({
       id: `cls-${crypto.randomUUID().slice(0, 8)}`,
       ...row,
@@ -662,6 +743,14 @@ app.post('/api/timetable/import-csv', requireAuth, requireCoordinator, async (re
     await writeEntries(updated);
     const meta = buildAutoSaveMetaRecord(req.authUser!, updated.length, 'manual');
     await writeAutoSaveMeta(meta);
+    await recordActivity({
+      category: 'timetable',
+      action: 'CSV_IMPORTED',
+      actorEmail: req.authUser!.email,
+      actorName: req.authUser!.name,
+      actorRole: req.authUser!.role,
+      summary: `Bulk CSV import (${mode}): added ${imported.length} class entries (${parsed.errors.length} skipped)`,
+    });
     res.status(201).json({ addedCount: imported.length, errors: parsed.errors, timetable: buildTimetablePayload(updated, meta) });
   } catch (err) {
     console.error(err);
@@ -704,7 +793,17 @@ app.post('/api/timetable/apply-fix', requireAuth, requireCoordinator, async (req
     await writeEntries(updated);
     const meta = buildAutoSaveMetaRecord(req.authUser!, updated.length, 'manual');
     await writeAutoSaveMeta(meta);
-    res.json({ applied: patched, timetable: buildTimetablePayload(updated, meta) });
+    const payload = buildTimetablePayload(updated, meta);
+    await recordActivity({
+      category: 'timetable',
+      action: 'CLASH_AUTO_OPTIMIZED',
+      actorEmail: req.authUser!.email,
+      actorName: req.authUser!.name,
+      actorRole: req.authUser!.role,
+      targetProfile: patched.batch,
+      summary: `Auto-optimized "${patched.subject}" (${patched.batch}) from ${target.day} ${formatTime12h(target.startTime)} to ${patched.day} ${formatTime12h(patched.startTime)}. Active clashes remaining: ${payload.summary.activeClashes}`,
+    });
+    res.json({ applied: patched, timetable: payload });
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: 'Unable to apply schedule fix.' });
@@ -716,6 +815,14 @@ app.post('/api/timetable/reset-demo', requireAuth, requireCoordinator, async (re
     await writeEntries(DEMO_SCHEDULE_ENTRIES);
     const meta = buildAutoSaveMetaRecord(req.authUser!, DEMO_SCHEDULE_ENTRIES.length, 'manual');
     await writeAutoSaveMeta(meta);
+    await recordActivity({
+      category: 'timetable',
+      action: 'DEMO_RESET',
+      actorEmail: req.authUser!.email,
+      actorName: req.authUser!.name,
+      actorRole: req.authUser!.role,
+      summary: 'Restored CSE 3rd Sem demo dataset with 3 intentional clashes',
+    });
     res.json({ timetable: buildTimetablePayload(DEMO_SCHEDULE_ENTRIES, meta) });
   } catch (err) {
     console.error(err);
@@ -734,6 +841,17 @@ app.post('/api/timetable/autosave', requireAuth, requireCoordinator, async (req:
     await writeEntries(validation.entries);
     const meta = buildAutoSaveMetaRecord(req.authUser!, validation.entries.length, source);
     await writeAutoSaveMeta(meta);
+    await recordActivity({
+      category: 'timetable',
+      action: 'TIMETABLE_AUTOSAVED',
+      actorEmail: req.authUser!.email,
+      actorName: req.authUser!.name,
+      actorRole: req.authUser!.role,
+      summary:
+        source === 'periodic'
+          ? `Periodic 5-minute auto-save persisted ${validation.entries.length} schedule entries`
+          : `Manual checkpoint save persisted ${validation.entries.length} schedule entries`,
+    });
     res.json({
       savedAt: meta.lastSavedAt,
       source,
@@ -797,6 +915,10 @@ app.post('/api/assistant/chat', requireAuth, async (req: AuthenticatedRequest, r
       res.status(400).json({ error: 'Please enter a timetable question.' });
       return;
     }
+    if (messageText.length > 1500) {
+      res.status(400).json({ error: 'Question is too long. Please keep it under 1,500 characters.' });
+      return;
+    }
     const ai = getGeminiClient();
     const [entries, allMessages] = await Promise.all([readEntries(), readChatHistory()]);
     const clashes = detectClashes(entries);
@@ -817,11 +939,18 @@ app.post('/api/assistant/chat', requireAuth, async (req: AuthenticatedRequest, r
         parts: [{ text: m.text }],
       }));
     const response = await ai.models.generateContent({
-      model: 'gemini-2.5-flash',
+      model: GEMINI_MODEL,
       contents: [...priorTurns, { role: 'user', parts: [{ text: messageText }] }],
-      config: { systemInstruction },
+      config: {
+        systemInstruction,
+        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+      },
     });
     const replyText = (response.text ?? '').trim();
+    if (!replyText) {
+      res.status(502).json({ error: 'AI Assistant returned an empty response. Please try again.' });
+      return;
+    }
     const relevantFixes = pickRelevantFixesForConversation(messageText, replyText, verifiedFixes);
     const userMessage: ChatMessageRecord = {
       id: `msg-${crypto.randomUUID().slice(0, 8)}`,
@@ -839,12 +968,27 @@ app.post('/api/assistant/chat', requireAuth, async (req: AuthenticatedRequest, r
       ...(relevantFixes.length > 0 ? { recommendedFixes: relevantFixes } : {}),
     };
     await writeChatHistory([...allMessages, userMessage, assistantMessage]);
+    await recordActivity({
+      category: 'assistant',
+      action: 'AI_ASSISTANT_QUERY',
+      actorEmail: authUser.email,
+      actorName: authUser.name,
+      actorRole: authUser.role,
+      targetProfile: authUser.facultyName ?? authUser.batch,
+      summary: `AI Assistant consulted (${authUser.role}): "${messageText.slice(0, 80)}${messageText.length > 80 ? '...' : ''}"`,
+    });
     res.json({ userMessage, assistantMessage, activeClashes: clashes.length });
   } catch (err) {
     console.error(err);
-    res.status(500).json({
-      error: err instanceof Error ? err.message : 'Unable to reach AI Timetable Assistant.',
-    });
+    const msg =
+      err instanceof Error
+        ? err.message
+        : 'Unable to reach AI Timetable Assistant.';
+    const status =
+      msg.includes('GEMINI_API_KEY') || msg.includes('API_KEY_INVALID')
+        ? 500
+        : 502;
+    res.status(status).json({ error: msg });
   }
 });
 
